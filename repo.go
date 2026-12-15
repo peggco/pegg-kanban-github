@@ -86,6 +86,11 @@ func resolveRepo(settings Settings, arg string) (string, string, string, error) 
 	if settings.Owner != "" && settings.Repo != "" {
 		return settings.Owner, settings.Repo, settings.Owner + "/" + settings.Repo, nil
 	}
+	if remote := gitRemoteRepo(arg); remote != "" {
+		if owner, repo, ok := splitRepoRef(remote); ok {
+			return owner, repo, owner + "/" + repo, nil
+		}
+	}
 	if remote := gitRemoteRepo(settings.workdir()); remote != "" {
 		if owner, repo, ok := splitRepoRef(remote); ok {
 			return owner, repo, owner + "/" + repo, nil
