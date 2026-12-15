@@ -15,6 +15,7 @@ const (
 	hookIssueFetch    = "kanban.issues.fetch"
 	hookRunPrepare    = "kanban.run.prepare"
 	hookCardSucceeded = "kanban.card.succeeded"
+	HookCardMerge     = "kanban.card.merge"
 
 	hookPriority = 10
 )
@@ -65,15 +66,16 @@ type IssueRef struct {
 }
 
 type Card struct {
-	ID        string    `json:"id"`
-	Title     string    `json:"title"`
-	Body      string    `json:"body,omitempty"`
-	Column    string    `json:"column"`
-	Priority  string    `json:"priority,omitempty"`
-	Labels    []string  `json:"labels,omitempty"`
-	Issue     *IssueRef `json:"issue,omitempty"`
-	CreatedAt string    `json:"created_at"`
-	UpdatedAt string    `json:"updated_at"`
+	ID        string      `json:"id"`
+	Title     string      `json:"title"`
+	Body      string      `json:"body,omitempty"`
+	Column    string      `json:"column"`
+	Priority  string      `json:"priority,omitempty"`
+	Labels    []string    `json:"labels,omitempty"`
+	Issue     *IssueRef   `json:"issue,omitempty"`
+	Context   *RunContext `json:"context,omitempty"`
+	CreatedAt string      `json:"created_at"`
+	UpdatedAt string      `json:"updated_at"`
 }
 
 type RunContext struct {
@@ -92,6 +94,21 @@ type RunPrepare struct {
 	BaseBranch            string     `json:"base_branch,omitempty"`
 	ChangeRequestProvider string     `json:"change_request_provider,omitempty"`
 	Context               RunContext `json:"context"`
+	Prepared              bool       `json:"prepared,omitempty"`
+}
+
+type CardMerge struct {
+	Card                  Card        `json:"card"`
+	Context               *RunContext `json:"context,omitempty"`
+	Repo                  string      `json:"repo"`
+	BaseBranch            string      `json:"base_branch,omitempty"`
+	Branch                string      `json:"branch,omitempty"`
+	ChangeRequestProvider string      `json:"change_request_provider,omitempty"`
+	Handled               bool        `json:"handled,omitempty"`
+	Merged                bool        `json:"merged,omitempty"`
+	Message               string      `json:"message,omitempty"`
+	Commit                string      `json:"commit,omitempty"`
+	URL                   string      `json:"url,omitempty"`
 }
 
 type CardSucceeded struct {
@@ -137,6 +154,12 @@ func hookSpecs() []peggplugin.HookSpec {
 			Kind:        peggplugin.HookAction,
 			Priority:    hookPriority,
 			Description: "Comment and open a pull request when a Kanban card succeeds",
+		},
+		{
+			Name:        HookCardMerge,
+			Kind:        peggplugin.HookFilter,
+			Priority:    hookPriority,
+			Description: "Merge the GitHub pull request for a Kanban card",
 		},
 	}
 }
@@ -197,6 +220,12 @@ func (g *GitHub) executeHook(ctx context.Context, settings Settings, req peggplu
 			return nil, false, err
 		}
 		return g.cardSucceededHook(ctx, settings, payload)
+	case HookCardMerge:
+		var payload CardMerge
+		if err := decodeHookValue(req.Value, &payload); err != nil {
+			return nil, false, err
+		}
+		return g.cardMergeHook(ctx, settings, payload)
 	default:
 		return nil, false, nil
 	}
@@ -282,7 +311,17 @@ func providerDetail(settings Settings, status AuthStatus, target string) string 
 }
 
 func (g *GitHub) runPrepareHook(settings Settings, payload RunPrepare) (json.RawMessage, bool, error) {
-	if !settings.Enabled || strings.TrimSpace(payload.Repo) == "" || !handlesChangeRequest(payload.ChangeRequestProvider) || !isGitRepo(payload.Repo) {
+	if !settings.Enabled || !handlesChangeRequest(payload.ChangeRequestProvider) {
+		return nil, false, nil
+	}
+	if payload.Prepared || (strings.TrimSpace(payload.Context.Kind) == "worktree" && strings.TrimSpace(payload.Context.Path) != "") {
+		value, err := json.Marshal(payload)
+		if err != nil {
+			return nil, false, err
+		}
+		return value, true, nil
+	}
+	if strings.TrimSpace(payload.Repo) == "" || !isGitRepo(payload.Repo) {
 		return nil, false, nil
 	}
 	base := strings.TrimSpace(payload.BaseBranch)
@@ -478,6 +517,90 @@ func (g *GitHub) cardSucceededHook(ctx context.Context, settings Settings, paylo
 	}
 
 	value, err := json.Marshal(result)
+	if err != nil {
+		return nil, false, err
+	}
+	return value, true, nil
+}
+
+func (g *GitHub) cardMergeHook(ctx context.Context, settings Settings, payload CardMerge) (json.RawMessage, bool, error) {
+	isIssueProvider := payload.Card.Issue != nil && strings.EqualFold(strings.TrimSpace(payload.Card.Issue.Provider), "github")
+	if !changeRequestTarget(payload.ChangeRequestProvider, isIssueProvider) {
+		return nil, false, nil
+	}
+	payload.Handled = true
+	fail := func(message string) (json.RawMessage, bool, error) {
+		payload.Merged = false
+		payload.Message = message
+		value, err := json.Marshal(payload)
+		if err != nil {
+			return nil, false, err
+		}
+		return value, true, nil
+	}
+	branch := strings.TrimSpace(payload.Branch)
+	if branch == "" && payload.Context != nil {
+		branch = strings.TrimSpace(payload.Context.Branch)
+	}
+	if branch == "" {
+		return fail("branch is required to merge a pull request")
+	}
+	repoArg := strings.TrimSpace(payload.Repo)
+	if isIssueProvider && payload.Card.Issue != nil && strings.TrimSpace(payload.Card.Issue.Repo) != "" {
+		repoArg = payload.Card.Issue.Repo
+	}
+	owner, repo, _, err := resolveRepo(settings, repoArg)
+	if err != nil {
+		if payload.Context != nil {
+			if resolvedOwner, resolvedRepo, _, remoteErr := resolveRepo(settings, payload.Context.Path); remoteErr == nil {
+				owner, repo, err = resolvedOwner, resolvedRepo, nil
+			}
+		}
+	}
+	if err != nil {
+		token, _ := resolveToken(settings)
+		return fail(redactWith(token, err.Error()))
+	}
+	token, _ := resolveToken(settings)
+	client := NewClient(settings, token)
+	pulls, err := client.ListPullsByHead(ctx, owner, repo, branch, 30)
+	if err != nil {
+		return fail(redactError(err).Error())
+	}
+	var match *PullRequest
+	for i := range pulls {
+		pr := pulls[i]
+		if pr.Head.Ref != "" && pr.Head.Ref != branch {
+			continue
+		}
+		if pr.State != "" && !strings.EqualFold(pr.State, "open") {
+			continue
+		}
+		match = &pr
+		break
+	}
+	if match == nil {
+		return fail(fmt.Sprintf("no open pull request found for branch %s", branch))
+	}
+	payload.URL = match.HTMLURL
+	result, err := client.MergePull(ctx, owner, repo, match.Number, "", "", "")
+	if err != nil {
+		return fail(redactError(err).Error())
+	}
+	if result == nil {
+		return fail("merge response was empty")
+	}
+	payload.Merged = result.Merged || strings.TrimSpace(result.SHA) != ""
+	payload.Commit = result.SHA
+	payload.Message = result.Message
+	if payload.Message == "" {
+		if payload.Merged {
+			payload.Message = fmt.Sprintf("merged pull request #%d", match.Number)
+		} else {
+			payload.Message = fmt.Sprintf("pull request #%d was not merged", match.Number)
+		}
+	}
+	value, err := json.Marshal(payload)
 	if err != nil {
 		return nil, false, err
 	}

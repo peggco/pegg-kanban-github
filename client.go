@@ -485,6 +485,40 @@ func (c *Client) ListPulls(ctx context.Context, owner, repo, state string, limit
 	return out, nil
 }
 
+func (c *Client) ListPullsByHead(ctx context.Context, owner, repo, head string, limit int) ([]PullRequest, error) {
+	if limit <= 0 {
+		limit = 30
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	query := url.Values{}
+	query.Set("state", "open")
+	query.Set("per_page", strconv.Itoa(limit))
+	if strings.TrimSpace(head) != "" {
+		if !strings.Contains(head, ":") && strings.TrimSpace(owner) != "" {
+			head = owner + ":" + head
+		}
+		query.Set("head", head)
+	}
+	var pulls []PullRequest
+	path := "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(repo) + "/pulls?" + query.Encode()
+	if _, err := c.do(ctx, http.MethodGet, path, nil, &pulls, ""); err != nil {
+		return nil, err
+	}
+	out := make([]PullRequest, 0, len(pulls))
+	for _, pr := range pulls {
+		if pr.Number == 0 {
+			continue
+		}
+		out = append(out, pr)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
 func (c *Client) GetPull(ctx context.Context, owner, repo string, number int) (*PullRequest, error) {
 	var out PullRequest
 	path := fmt.Sprintf("/repos/%s/%s/pulls/%d", url.PathEscape(owner), url.PathEscape(repo), number)

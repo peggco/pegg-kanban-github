@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -44,6 +45,7 @@ func TestHookSpecsAndCapability(t *testing.T) {
 		{hookIssueFetch, peggplugin.HookFilter},
 		{hookRunPrepare, peggplugin.HookFilter},
 		{hookCardSucceeded, peggplugin.HookAction},
+		{HookCardMerge, peggplugin.HookFilter},
 	}
 	if len(specs) != len(want) {
 		t.Fatalf("specs = %#v", specs)
@@ -534,5 +536,211 @@ func TestWorktreePrepareSkipsNonGitRepo(t *testing.T) {
 	}
 	if result.Handled {
 		t.Fatal("run.prepare should be skipped for a non-git repository")
+	}
+}
+
+func TestWorktreePrepareSkipsPreparedContext(t *testing.T) {
+	repo := initGitRepo(t)
+	preparedPath := t.TempDir()
+	g := &GitHub{settings: Settings{Enabled: true, WorktreeRoot: ".pegg-worktrees", DefaultBase: "main"}}
+	cardContext := &RunContext{Kind: "worktree", Path: preparedPath, Branch: "pegg/existing", Base: "main", Label: "existing"}
+	cases := []RunPrepare{
+		{
+			Card:       Card{ID: "card-abc", Title: "Fix login", Context: cardContext},
+			Repo:       repo,
+			BaseBranch: "main",
+			Context:    *cardContext,
+			Prepared:   true,
+		},
+		{
+			Card:       Card{ID: "card-abc", Title: "Fix login", Context: cardContext},
+			Repo:       repo,
+			BaseBranch: "main",
+			Context:    *cardContext,
+		},
+	}
+	for i, tc := range cases {
+		payload, _ := json.Marshal(tc)
+		result, err := g.ExecuteHook(peggplugin.HookRequest{Name: hookRunPrepare, Value: payload})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result == nil || !result.Handled {
+			t.Fatalf("case %d: result = %#v", i, result)
+		}
+		var prepared RunPrepare
+		if err := json.Unmarshal(result.Value, &prepared); err != nil {
+			t.Fatal(err)
+		}
+		if prepared.Context.Kind != cardContext.Kind || prepared.Context.Path != cardContext.Path ||
+			prepared.Context.Branch != cardContext.Branch || prepared.Context.Base != cardContext.Base ||
+			prepared.Context.Label != cardContext.Label {
+			t.Fatalf("case %d: context = %#v", i, prepared.Context)
+		}
+		if prepared.Card.Context == nil || prepared.Card.Context.Kind != cardContext.Kind ||
+			prepared.Card.Context.Path != cardContext.Path || prepared.Card.Context.Branch != cardContext.Branch {
+			t.Fatalf("case %d: card context = %#v", i, prepared.Card.Context)
+		}
+	}
+	if _, err := os.Stat(repo + "/.pegg-worktrees"); !os.IsNotExist(err) {
+		t.Fatalf("prepared run should not create worktrees: %v", err)
+	}
+}
+
+func TestCardMergeHookMergesPullRequest(t *testing.T) {
+	var listed, merged bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/pulls":
+			listed = true
+			if r.URL.Query().Get("state") != "open" || r.URL.Query().Get("head") != "acme:pegg/fix" {
+				t.Errorf("query = %s", r.URL.RawQuery)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `[{"number":7,"state":"open","html_url":"https://github.com/acme/widgets/pull/7","head":{"ref":"pegg/fix"},"base":{"ref":"main"}}]`)
+		case r.Method == http.MethodPut && r.URL.Path == "/repos/acme/widgets/pulls/7/merge":
+			merged = true
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"sha":"abc1234","merged":true,"message":"Pull Request successfully merged"}`)
+		default:
+			t.Errorf("request = %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	g := testPlugin(t, server.URL)
+	settings := g.currentSettings()
+	settings.Owner = "acme"
+	settings.Repo = "widgets"
+	g.setSettings(settings)
+
+	raw, _ := json.Marshal(CardMerge{
+		Card:                  Card{ID: "card-1", Title: "Fix login", Context: &RunContext{Kind: "worktree", Path: t.TempDir(), Branch: "pegg/fix"}},
+		Context:               &RunContext{Kind: "worktree", Path: t.TempDir(), Branch: "pegg/fix", Base: "main"},
+		Repo:                  t.TempDir(),
+		Branch:                "pegg/fix",
+		BaseBranch:            "main",
+		ChangeRequestProvider: "github",
+	})
+	result, err := g.ExecuteHook(peggplugin.HookRequest{Name: HookCardMerge, Kind: peggplugin.HookFilter, Value: raw})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result == nil || !result.Handled {
+		t.Fatalf("result = %#v", result)
+	}
+	if !listed || !merged {
+		t.Fatalf("listed = %t, merged = %t", listed, merged)
+	}
+	var out CardMerge
+	if err := json.Unmarshal(result.Value, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !out.Handled || !out.Merged || out.Commit != "abc1234" || out.URL != "https://github.com/acme/widgets/pull/7" ||
+		out.Message != "Pull Request successfully merged" {
+		t.Fatalf("out = %#v", out)
+	}
+	if out.Card.Context == nil || out.Card.Context.Branch != "pegg/fix" {
+		t.Fatalf("card context was lost: %#v", out.Card.Context)
+	}
+}
+
+func TestCardMergeHookNoPullRequest(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/pulls" {
+			fmt.Fprint(w, `[]`)
+			return
+		}
+		t.Errorf("request = %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer server.Close()
+
+	g := testPlugin(t, server.URL)
+	settings := g.currentSettings()
+	settings.Owner = "acme"
+	settings.Repo = "widgets"
+	g.setSettings(settings)
+
+	raw, _ := json.Marshal(CardMerge{
+		Card:                  Card{ID: "card-1", Title: "Fix login"},
+		Repo:                  "acme/widgets",
+		Branch:                "pegg/missing",
+		ChangeRequestProvider: "github",
+	})
+	result, err := g.ExecuteHook(peggplugin.HookRequest{Name: HookCardMerge, Kind: peggplugin.HookFilter, Value: raw})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result == nil || !result.Handled {
+		t.Fatalf("result = %#v", result)
+	}
+	var out CardMerge
+	if err := json.Unmarshal(result.Value, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !out.Handled || out.Merged || !strings.Contains(out.Message, "no open pull request") {
+		t.Fatalf("out = %#v", out)
+	}
+}
+
+func TestCardMergeHookOtherProviderNoop(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		fmt.Fprint(w, `{}`)
+	}))
+	defer server.Close()
+
+	g := testPlugin(t, server.URL)
+	raw := json.RawMessage(`{"card":{"id":"card-1","issue":{"provider":"jira","repo":"ABC","key":"ABC-1"}},"repo":"acme/widgets","branch":"pegg/fix","change_request_provider":"bitbucket"}`)
+	result, err := g.ExecuteHook(peggplugin.HookRequest{Name: HookCardMerge, Kind: peggplugin.HookFilter, Value: raw})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result == nil || result.Handled {
+		t.Fatalf("result = %#v", result)
+	}
+	if requests.Load() != 0 {
+		t.Fatalf("not-routed merge made %d requests", requests.Load())
+	}
+}
+
+func TestCardMergeHookRedactsError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		fmt.Fprint(w, `{"message":"bad credentials test-token-value"}`)
+	}))
+	defer server.Close()
+
+	g := testPlugin(t, server.URL)
+	settings := g.currentSettings()
+	settings.Owner = "acme"
+	settings.Repo = "widgets"
+	g.setSettings(settings)
+
+	raw, _ := json.Marshal(CardMerge{
+		Card:                  Card{ID: "card-1"},
+		Repo:                  "acme/widgets",
+		Branch:                "pegg/fix",
+		ChangeRequestProvider: "github",
+	})
+	result, err := g.ExecuteHook(peggplugin.HookRequest{Name: HookCardMerge, Kind: peggplugin.HookFilter, Value: raw})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result == nil || !result.Handled {
+		t.Fatalf("result = %#v", result)
+	}
+	if strings.Contains(string(result.Value), "test-token-value") {
+		t.Fatalf("token leaked: %s", result.Value)
+	}
+	var out CardMerge
+	if err := json.Unmarshal(result.Value, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !out.Handled || out.Merged || !strings.Contains(strings.ToLower(out.Message), "[redacted]") {
+		t.Fatalf("out = %#v", out)
 	}
 }
